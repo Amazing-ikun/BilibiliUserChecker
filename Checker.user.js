@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站用户成分指示器
 // @namespace    https://github.com/klxf
-// @version      2.6.9
+// @version      2.6.10
 // @description  适配新版评论区 Shadow DOM，支持远程规则库、游戏/主播库、可点击成分标签与粉丝牌名称匹配
 // @author       klxf, trychen, miayoshi（原作者）；Shadow DOM 修复版
 // @license      GPLv3
@@ -40,6 +40,12 @@
     const DEFAULT_MIRROR = 'https://ghproxy.net/';
     const SOURCE_WEIGHTS = { dynamic: 3, medal: 3, decoration: 2, forward: 1, following: 1 };
     const DEFAULT_MIN_SCORE = 2;
+    const SCRIPT_VERSION = '2.6.10';
+    const UPDATE_URL_GITHUB = 'https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js';
+    const UPDATE_URL_MIRROR = 'https://ghproxy.net/https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js';
+    const UPDATE_CHECK_KEY = 'script_update_check';
+    const UPDATE_SNOOZE_KEY = 'script_update_snooze';
+    const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
     const RULES_PUBLIC_KEY_SPKI = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECZar67UWwgkWVYYjSu6hgD3TRoFqeHd/DgqGxcqBZHmiPoLZYoxS2U9q73oj07IUKZnQRzyVKyTfjTTyxPKKlQ==';
 
     /* __EMBEDDED_RULES_START__ */
@@ -535,16 +541,30 @@
         ));
     }
 
+    function insideCommentText(el) {
+        if (el.closest && el.closest('bili-rich-text')) return true;
+        let root = el.getRootNode();
+        let depth = 0;
+        while (root && root.host && depth < 8) {
+            if ((root.host.tagName || '').toLowerCase() === 'bili-rich-text') return true;
+            root = root.host.getRootNode();
+            depth++;
+        }
+        return false;
+    }
+
     function findCandidates(root) {
         const out = [];
         let anchors = [];
         try { anchors = root.querySelectorAll('a[href*="space.bilibili.com/"]'); } catch (e) { anchors = []; }
         for (const anchor of anchors) {
             if (isOwnUI(anchor) || !inComment(anchor)) continue;
+            if (insideCommentText(anchor)) continue;
             const match = (anchor.getAttribute('href') || '').match(/space\.bilibili\.com\/(\d+)/);
             if (!match) continue;
             const text = (anchor.textContent || '').trim();
             if (!text || text.length > 30) continue;
+            if (text.charAt(0) === '@') continue;
             out.push({ el: anchor, uid: match[1], name: text });
         }
 
@@ -554,6 +574,7 @@
         } catch (e) { named = []; }
         for (const node of named) {
             if (node.tagName === 'A' || isOwnUI(node)) continue;
+            if (insideCommentText(node)) continue;
             if (!inComment(node)) continue;
             if (node.querySelector('a[href*="space.bilibili.com/"]')) continue;
             const text = (node.textContent || '').trim();
@@ -1972,6 +1993,96 @@
         document.body.appendChild(overlay);
     }
 
+    /* ---------------- 版本更新检查 ---------------- */
+
+    function compareVersion(a, b) {
+        const pa = String(a).split('.').map(function (n) { return parseInt(n, 10) || 0; });
+        const pb = String(b).split('.').map(function (n) { return parseInt(n, 10) || 0; });
+        const len = Math.max(pa.length, pb.length);
+        for (let i = 0; i < len; i++) {
+            const x = pa[i] || 0;
+            const y = pb[i] || 0;
+            if (x > y) return 1;
+            if (x < y) return -1;
+        }
+        return 0;
+    }
+
+    function fetchScriptText(url) {
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: url,
+                timeout: 15000,
+                headers: { 'Cache-Control': 'no-cache' },
+                onload: function (res) {
+                    if (res.status >= 200 && res.status < 300 && res.responseText) {
+                        resolve(res.responseText);
+                    } else {
+                        reject(new Error('HTTP ' + res.status));
+                    }
+                },
+                onerror: function () { reject(new Error('网络错误')); },
+                ontimeout: function () { reject(new Error('请求超时')); }
+            });
+        });
+    }
+
+    function showUpdateNotice(version, installUrl) {
+        if (document.getElementById('bili-composition-update')) return;
+        const box = el('div',
+            'position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:320px;'
+            + 'background:#fff;color:#222;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.25);'
+            + 'padding:12px 14px;' + FONT);
+        box.id = 'bili-composition-update';
+        box.appendChild(el('div', 'font-weight:700;margin-bottom:6px;',
+            'B站成分指示器有新版本 ' + version));
+        box.appendChild(el('div', 'color:#666;font-size:12px;margin-bottom:10px;',
+            '当前版本 ' + SCRIPT_VERSION + '，点击更新将打开安装页。'));
+        const actions = el('div', 'display:flex;gap:8px;justify-content:flex-end;');
+        const later = el('button',
+            'border:none;background:#eee;border-radius:6px;padding:4px 12px;cursor:pointer;', '稍后');
+        const update = el('button',
+            'border:none;background:#07beff;color:#04222e;border-radius:6px;padding:4px 12px;'
+            + 'cursor:pointer;font-weight:600;', '更新');
+        later.addEventListener('click', function () {
+            box.remove();
+            try { GM_setValue(UPDATE_SNOOZE_KEY, version); } catch (e) {}
+        });
+        update.addEventListener('click', function () {
+            try { window.open(installUrl, '_blank'); } catch (e) {}
+            box.remove();
+        });
+        actions.appendChild(later);
+        actions.appendChild(update);
+        box.appendChild(actions);
+        document.body.appendChild(box);
+    }
+
+    function checkScriptUpdate() {
+        let last = 0;
+        try { last = Number(GM_getValue(UPDATE_CHECK_KEY)) || 0; } catch (e) {}
+        if (Date.now() - last < UPDATE_CHECK_INTERVAL) return;
+        try { GM_setValue(UPDATE_CHECK_KEY, Date.now()); } catch (e) {}
+        let snoozed = '';
+        try { snoozed = String(GM_getValue(UPDATE_SNOOZE_KEY) || ''); } catch (e) {}
+        const sources = [UPDATE_URL_GITHUB, UPDATE_URL_MIRROR];
+        let index = 0;
+        function tryNext() {
+            if (index >= sources.length) return;
+            const url = sources[index++];
+            fetchScriptText(url).then(function (text) {
+                const match = text.match(/\/\/\s*@version\s+([0-9][0-9.]*)/);
+                if (!match) { tryNext(); return; }
+                const remote = match[1].trim();
+                if (remote !== snoozed && compareVersion(remote, SCRIPT_VERSION) > 0) {
+                    showUpdateNotice(remote, url);
+                }
+            }).catch(function () { tryNext(); });
+        }
+        tryNext();
+    }
+
     /* ---------------- 启动与调度 ---------------- */
 
     function scheduleScan() {
@@ -2049,7 +2160,7 @@
         try {
             const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
             target.__BSPC__ = {
-                version: '2.6.9',
+                version: SCRIPT_VERSION,
                 setDebug: setDebug,
                 scan: scheduleScan,
                 refreshRules: function () { return refreshRules(true); },
@@ -2061,8 +2172,9 @@
             };
         } catch (e) {}
         refreshRules(false);
-        console.info('[B站用户成分指示器] v2.6.9 已启动 | 规则库',
+        console.info('[B站用户成分指示器] v' + SCRIPT_VERSION + ' 已启动 | 规则库',
             rulesMeta.version, rulesMeta.count, '条 | 来源', rulesMeta.source);
+        setTimeout(checkScriptUpdate, 3000);
     }
 
     if (document.readyState === 'loading') {
