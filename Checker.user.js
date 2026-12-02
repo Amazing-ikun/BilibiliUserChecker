@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站用户成分指示器
 // @namespace    https://github.com/klxf
-// @version      2.6.10
+// @version      2.6.11
 // @description  适配新版评论区 Shadow DOM，支持远程规则库、游戏/主播库、可点击成分标签与粉丝牌名称匹配
 // @author       klxf, trychen, miayoshi（原作者）；Shadow DOM 修复版
 // @license      GPLv3
@@ -16,6 +16,7 @@
 // @connect      api.live.bilibili.com
 // @connect      raw.githubusercontent.com
 // @connect      ghproxy.net
+// @connect      *
 // @downloadURL  https://ghproxy.net/https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js
 // @updateURL    https://ghproxy.net/https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js
 // @grant        GM_setValue
@@ -40,12 +41,13 @@
     const DEFAULT_MIRROR = 'https://ghproxy.net/';
     const SOURCE_WEIGHTS = { dynamic: 3, medal: 3, decoration: 2, forward: 1, following: 1 };
     const DEFAULT_MIN_SCORE = 2;
-    const SCRIPT_VERSION = '2.6.10';
+    const SCRIPT_VERSION = '2.6.11';
     const UPDATE_URL_GITHUB = 'https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js';
     const UPDATE_URL_MIRROR = 'https://ghproxy.net/https://raw.githubusercontent.com/Amazing-ikun/BilibiliUserChecker/main/Checker.user.js';
     const UPDATE_CHECK_KEY = 'script_update_check';
     const UPDATE_SNOOZE_KEY = 'script_update_snooze';
-    const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+    const UPDATE_PENDING_KEY = 'script_update_pending';
+    const DEFAULT_UPDATE_INTERVAL_HOURS = 168;
     const RULES_PUBLIC_KEY_SPKI = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECZar67UWwgkWVYYjSu6hgD3TRoFqeHd/DgqGxcqBZHmiPoLZYoxS2U9q73oj07IUKZnQRzyVKyTfjTTyxPKKlQ==';
 
     /* __EMBEDDED_RULES_START__ */
@@ -220,7 +222,13 @@
             useRemoteRules: true,
             rulesUrl: DEFAULT_RULES_URL,
             mirrorPrefix: DEFAULT_MIRROR,
-            minScore: DEFAULT_MIN_SCORE
+            minScore: DEFAULT_MIN_SCORE,
+            autoUpdate: true,
+            updateInterval: DEFAULT_UPDATE_INTERVAL_HOURS,
+            updateUrl: '',
+            skipVersion: '',
+            silentUpdate: false,
+            majorOnly: false
         };
         let saved = null;
         try { saved = GM_getValue('options_v3'); } catch (e) {}
@@ -238,7 +246,15 @@
                     ? saved.mirrorPrefix.trim() : DEFAULT_MIRROR,
                 minScore: Number.isFinite(Number(saved.minScore))
                     ? Math.min(5, Math.max(1, Math.round(Number(saved.minScore))))
-                    : DEFAULT_MIN_SCORE
+                    : DEFAULT_MIN_SCORE,
+                autoUpdate: saved.autoUpdate !== false,
+                updateInterval: Number.isFinite(Number(saved.updateInterval)) && Number(saved.updateInterval) > 0
+                    ? Math.round(Number(saved.updateInterval))
+                    : DEFAULT_UPDATE_INTERVAL_HOURS,
+                updateUrl: typeof saved.updateUrl === 'string' ? saved.updateUrl.trim() : '',
+                skipVersion: typeof saved.skipVersion === 'string' ? saved.skipVersion.trim() : '',
+                silentUpdate: saved.silentUpdate === true,
+                majorOnly: saved.majorOnly === true
             };
         }
         return defaults;
@@ -1970,14 +1986,14 @@
                 return;
             }
             const previousRemote = options.useRemoteRules + '|' + options.rulesUrl + '|' + options.mirrorPrefix;
-            options = {
+            options = Object.assign({}, options, {
                 useFollowings: !!followOption.input.checked,
                 useMedals: !!medalOption.input.checked,
                 useRemoteRules: !!remoteOption.input.checked,
                 rulesUrl: rulesUrlInput.value.trim(),
                 mirrorPrefix: mirrorInput.value.trim(),
                 minScore: Math.min(5, Math.max(1, Math.round(Number(scoreInput.value) || DEFAULT_MIN_SCORE)))
-            };
+            });
             saveOptions();
             checkers = draft;
             saveCheckers();
@@ -2059,28 +2075,249 @@
         document.body.appendChild(box);
     }
 
-    function checkScriptUpdate() {
-        let last = 0;
-        try { last = Number(GM_getValue(UPDATE_CHECK_KEY)) || 0; } catch (e) {}
-        if (Date.now() - last < UPDATE_CHECK_INTERVAL) return;
+    function updateCheckIntervalMs() {
+        const hours = Number(options.updateInterval);
+        const safe = Number.isFinite(hours) && hours > 0 ? hours : DEFAULT_UPDATE_INTERVAL_HOURS;
+        return safe * 60 * 60 * 1000;
+    }
+
+    function updateSources() {
+        const sources = [];
+        const custom = typeof options.updateUrl === 'string' ? options.updateUrl.trim() : '';
+        if (/^https?:\/\//i.test(custom)) sources.push(custom);
+        sources.push(UPDATE_URL_GITHUB, UPDATE_URL_MIRROR);
+        return sources;
+    }
+
+    function isImportantBump(remote, local) {
+        const r = String(remote).split('.').map(function (n) { return parseInt(n, 10) || 0; });
+        const l = String(local).split('.').map(function (n) { return parseInt(n, 10) || 0; });
+        const rMajor = r[0] || 0;
+        const rMinor = r[1] || 0;
+        const lMajor = l[0] || 0;
+        const lMinor = l[1] || 0;
+        return rMajor > lMajor || (rMajor === lMajor && rMinor > lMinor);
+    }
+
+    function fetchRemoteVersion() {
+        const sources = updateSources();
+        let index = 0;
+        return new Promise(function (resolve, reject) {
+            function tryNext() {
+                if (index >= sources.length) { reject(new Error('所有来源均不可用')); return; }
+                const url = sources[index++];
+                fetchScriptText(url).then(function (text) {
+                    const match = text.match(/\/\/\s*@version\s+([0-9][0-9.]*)/);
+                    if (!match) { tryNext(); return; }
+                    resolve({ version: match[1].trim(), url: url });
+                }).catch(function () { tryNext(); });
+            }
+            tryNext();
+        });
+    }
+
+    function savePendingUpdate(info) {
+        try {
+            GM_setValue(UPDATE_PENDING_KEY, info ? { version: info.version, url: info.url } : null);
+        } catch (e) {}
+    }
+
+    function loadPendingUpdate() {
+        let pending = null;
+        try { pending = GM_getValue(UPDATE_PENDING_KEY); } catch (e) {}
+        if (pending && typeof pending === 'object' && typeof pending.version === 'string'
+            && compareVersion(pending.version, SCRIPT_VERSION) > 0) {
+            return pending;
+        }
+        return null;
+    }
+
+    function checkScriptUpdate(force) {
+        if (!force && !options.autoUpdate) return Promise.resolve({ status: 'disabled' });
+        if (!force) {
+            let last = 0;
+            try { last = Number(GM_getValue(UPDATE_CHECK_KEY)) || 0; } catch (e) {}
+            if (Date.now() - last < updateCheckIntervalMs()) return Promise.resolve({ status: 'skipped' });
+        }
         try { GM_setValue(UPDATE_CHECK_KEY, Date.now()); } catch (e) {}
         let snoozed = '';
         try { snoozed = String(GM_getValue(UPDATE_SNOOZE_KEY) || ''); } catch (e) {}
-        const sources = [UPDATE_URL_GITHUB, UPDATE_URL_MIRROR];
-        let index = 0;
-        function tryNext() {
-            if (index >= sources.length) return;
-            const url = sources[index++];
-            fetchScriptText(url).then(function (text) {
-                const match = text.match(/\/\/\s*@version\s+([0-9][0-9.]*)/);
-                if (!match) { tryNext(); return; }
-                const remote = match[1].trim();
-                if (remote !== snoozed && compareVersion(remote, SCRIPT_VERSION) > 0) {
-                    showUpdateNotice(remote, url);
-                }
-            }).catch(function () { tryNext(); });
+        return fetchRemoteVersion().then(function (info) {
+            const newer = compareVersion(info.version, SCRIPT_VERSION) > 0;
+            const qualifies = newer && (!options.majorOnly || isImportantBump(info.version, SCRIPT_VERSION));
+            const skipped = (!!options.skipVersion && info.version === options.skipVersion)
+                || info.version === snoozed;
+            let shown = false;
+            if (qualifies && !skipped && !options.silentUpdate) {
+                showUpdateNotice(info.version, info.url);
+                shown = true;
+            }
+            savePendingUpdate(qualifies && !skipped ? { version: info.version, url: info.url } : null);
+            return {
+                status: newer ? 'update' : 'latest',
+                version: info.version,
+                url: info.url,
+                qualifies: qualifies,
+                skipped: skipped,
+                shown: shown
+            };
+        }).catch(function (err) {
+            return { status: 'error', error: err && err.message ? err.message : String(err) };
+        });
+    }
+
+    function openUpdateSettings() {
+        if (document.getElementById('bili-composition-update-settings')) return;
+        const inputStyle = 'width:100%;box-sizing:border-box;margin:4px 0;padding:5px 8px;'
+            + 'border:1px solid #ccc;border-radius:6px;font-size:12px;';
+        const overlay = el('div',
+            'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.55);'
+            + 'display:flex;align-items:flex-start;justify-content:center;' + FONT);
+        overlay.id = 'bili-composition-update-settings';
+        const panel = el('div',
+            'margin-top:8vh;width:min(480px,92vw);max-height:84vh;overflow:auto;background:#fff;color:#222;'
+            + 'border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.35);padding:16px 18px;');
+        panel.addEventListener('click', function (event) { event.stopPropagation(); });
+        overlay.addEventListener('click', function () { overlay.remove(); });
+
+        const header = el('div', 'display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;');
+        header.appendChild(el('div', 'font-size:16px;font-weight:700;', '更新设置'));
+        const closeBtn = el('button', 'border:none;background:#eee;border-radius:6px;padding:4px 10px;cursor:pointer;', '关闭');
+        closeBtn.addEventListener('click', function () { overlay.remove(); });
+        header.appendChild(closeBtn);
+        panel.appendChild(header);
+
+        function checkboxLine(text, checked) {
+            const label = el('label', 'display:flex;align-items:center;gap:6px;margin:6px 0;cursor:pointer;');
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = checked;
+            label.appendChild(input);
+            label.appendChild(document.createTextNode(text));
+            return { label: label, input: input };
         }
-        tryNext();
+
+        const autoOption = checkboxLine('自动检查更新', options.autoUpdate !== false);
+        const majorOption = checkboxLine('仅在重要版本时提示（如 2.6.x → 2.7.x，忽略末位小更新）', options.majorOnly === true);
+        const silentOption = checkboxLine('静默检查（不弹右下角提示，仅在此面板查看）', options.silentUpdate === true);
+        panel.appendChild(autoOption.label);
+        panel.appendChild(majorOption.label);
+        panel.appendChild(silentOption.label);
+
+        const intervalRow = el('label', 'display:flex;align-items:center;gap:6px;margin:10px 0 4px;flex-wrap:wrap;');
+        intervalRow.appendChild(document.createTextNode('检查新版本的间隔：'));
+        const intervalInput = document.createElement('input');
+        intervalInput.type = 'number';
+        intervalInput.min = '1';
+        intervalInput.max = '8760';
+        intervalInput.step = '1';
+        intervalInput.value = String(options.updateInterval || DEFAULT_UPDATE_INTERVAL_HOURS);
+        intervalInput.style.cssText = 'width:80px;padding:4px 6px;border:1px solid #ccc;border-radius:6px;';
+        intervalRow.appendChild(intervalInput);
+        intervalRow.appendChild(document.createTextNode('小时（默认 168，即 7 天）'));
+        panel.appendChild(intervalRow);
+
+        panel.appendChild(el('label', 'display:block;margin:10px 0 2px;color:#555;', '跳过指定版本（留空表示不跳过）：'));
+        const skipInput = el('input', inputStyle);
+        skipInput.placeholder = '例如 2.6.12';
+        skipInput.value = options.skipVersion || '';
+        panel.appendChild(skipInput);
+
+        panel.appendChild(el('label', 'display:block;margin:10px 0 2px;color:#555;',
+            '自定义更新源 URL（可选，优先于内置 GitHub / 镜像）：'));
+        const urlInput = el('input', inputStyle);
+        urlInput.placeholder = 'https://.../Checker.user.js';
+        urlInput.value = options.updateUrl || '';
+        panel.appendChild(urlInput);
+
+        const message = el('div', 'margin-top:8px;color:#666;min-height:18px;font-size:12px;');
+        panel.appendChild(message);
+
+        const actions = el('div', 'margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;');
+        const checkNowBtn = el('button',
+            'border:none;background:#e3f2fd;color:#1565c0;border-radius:6px;padding:6px 12px;cursor:pointer;',
+            '立即检查更新');
+        const installBtn = el('button',
+            'display:none;border:none;background:#07beff;color:#04222e;border-radius:6px;padding:6px 12px;'
+            + 'cursor:pointer;font-weight:600;', '打开安装页');
+        const saveBtn = el('button',
+            'border:none;background:#4caf50;color:#fff;border-radius:6px;padding:6px 14px;cursor:pointer;'
+            + 'font-weight:600;margin-left:auto;', '保存');
+        actions.appendChild(checkNowBtn);
+        actions.appendChild(installBtn);
+        actions.appendChild(saveBtn);
+        panel.appendChild(actions);
+
+        let installUrl = '';
+        function offerInstall(url) {
+            installUrl = url || '';
+            installBtn.style.display = installUrl ? 'inline-block' : 'none';
+        }
+        installBtn.addEventListener('click', function () {
+            if (installUrl) { try { window.open(installUrl, '_blank'); } catch (e) {} }
+        });
+
+        const pending = loadPendingUpdate();
+        if (pending) {
+            offerInstall(pending.url);
+            message.style.color = '#1565c0';
+            message.textContent = '检测到新版本 ' + pending.version + '（当前 ' + SCRIPT_VERSION + '），可点“打开安装页”。';
+        }
+
+        checkNowBtn.addEventListener('click', function () {
+            message.style.color = '#666';
+            message.textContent = '正在检查…';
+            offerInstall('');
+            checkScriptUpdate(true).then(function (result) {
+                if (result.status === 'update') {
+                    offerInstall(result.url);
+                    if (result.skipped) {
+                        message.style.color = '#ef6c00';
+                        message.textContent = '发现新版本 ' + result.version + '，但已在“跳过/稍后”列表中。';
+                    } else if (!result.qualifies) {
+                        message.style.color = '#ef6c00';
+                        message.textContent = '发现新版本 ' + result.version + '，但按“仅重要版本”规则未提示。';
+                    } else {
+                        message.style.color = '#1565c0';
+                        message.textContent = '发现新版本 ' + result.version + '（当前 ' + SCRIPT_VERSION + '）。';
+                    }
+                } else if (result.status === 'latest') {
+                    message.style.color = '#2e7d32';
+                    message.textContent = '已是最新版本 ' + SCRIPT_VERSION + '。';
+                } else {
+                    message.style.color = '#c62828';
+                    message.textContent = '检查失败：' + (result.error || '未知错误');
+                }
+            });
+        });
+
+        saveBtn.addEventListener('click', function () {
+            const hours = Math.round(Number(intervalInput.value));
+            const skip = skipInput.value.trim();
+            const customUrl = urlInput.value.trim();
+            if (skip && !/^\d+(\.\d+){0,3}$/.test(skip)) {
+                message.style.color = '#c62828';
+                message.textContent = '跳过版本格式无效，应为类似 2.6.12 的版本号。';
+                return;
+            }
+            if (customUrl && !/^https?:\/\//i.test(customUrl)) {
+                message.style.color = '#c62828';
+                message.textContent = '自定义更新源需以 http(s):// 开头。';
+                return;
+            }
+            options.autoUpdate = !!autoOption.input.checked;
+            options.majorOnly = !!majorOption.input.checked;
+            options.silentUpdate = !!silentOption.input.checked;
+            options.updateInterval = Number.isFinite(hours) && hours > 0
+                ? Math.min(8760, hours) : DEFAULT_UPDATE_INTERVAL_HOURS;
+            options.skipVersion = skip;
+            options.updateUrl = customUrl;
+            saveOptions();
+            overlay.remove();
+        });
+
+        overlay.appendChild(panel);
+        document.body.appendChild(overlay);
     }
 
     /* ---------------- 启动与调度 ---------------- */
@@ -2133,6 +2370,7 @@
         ensureUiStyle();
         installTagClickGuard();
         try { GM_registerMenuCommand('成分检查设置', openSettings); } catch (e) {}
+        try { GM_registerMenuCommand('更新设置', openUpdateSettings); } catch (e) {}
         try {
             GM_registerMenuCommand('切换诊断日志（开/关）', function () { setDebug(!debug); });
         } catch (e) {}
