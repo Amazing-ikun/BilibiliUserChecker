@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站用户成分指示器
 // @namespace    https://github.com/klxf
-// @version      2.6.8
+// @version      2.6.9
 // @description  适配新版评论区 Shadow DOM，支持远程规则库、游戏/主播库、可点击成分标签与粉丝牌名称匹配
 // @author       klxf, trychen, miayoshi（原作者）；Shadow DOM 修复版
 // @license      GPLv3
@@ -1706,15 +1706,22 @@
         rulesStatusEl = rulesStatus;
         const refreshRulesBtn = el('button',
             'border:none;background:#e3f2fd;color:#1565c0;border-radius:6px;padding:4px 10px;'
-            + 'cursor:pointer;margin-top:6px;', '立即刷新规则库');
+            + 'cursor:pointer;', '立即刷新规则库');
         refreshRulesBtn.addEventListener('click', function () {
             rulesStatus.textContent = '正在刷新…';
             refreshRules(true).then(function (ok) {
                 rulesStatus.textContent = rulesStatusText() + (ok ? '（已更新）' : '（未更新，使用现有规则）');
             });
         });
+        const topApplyBtn = el('button',
+            'border:none;background:#4caf50;color:#fff;border-radius:6px;padding:4px 10px;cursor:pointer;font-weight:600;',
+            '应用并关闭');
+        topApplyBtn.addEventListener('click', applyAndClose);
+        const optionActions = el('div', 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;');
+        optionActions.appendChild(refreshRulesBtn);
+        optionActions.appendChild(topApplyBtn);
         optionsBox.appendChild(rulesStatus);
-        optionsBox.appendChild(refreshRulesBtn);
+        optionsBox.appendChild(optionActions);
         panel.appendChild(optionsBox);
 
         const manualBox = el('div', 'margin-bottom:12px;padding:8px 10px;border:1px solid #eee;border-radius:8px;');
@@ -1934,7 +1941,9 @@
             renderList();
         });
 
-        applyBtn.addEventListener('click', function () {
+        applyBtn.addEventListener('click', applyAndClose);
+
+        function applyAndClose() {
             if (!draft.length) {
                 message.textContent = '至少保留一个检查项';
                 return;
@@ -1956,7 +1965,7 @@
             if (options.useRemoteRules && currentRemote !== previousRemote) {
                 refreshRules(true);
             }
-        });
+        }
 
         renderList();
         overlay.appendChild(panel);
@@ -2040,7 +2049,7 @@
         try {
             const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
             target.__BSPC__ = {
-                version: '2.6.8',
+                version: '2.6.9',
                 setDebug: setDebug,
                 scan: scheduleScan,
                 refreshRules: function () { return refreshRules(true); },
@@ -2052,7 +2061,7 @@
             };
         } catch (e) {}
         refreshRules(false);
-        console.info('[B站用户成分指示器] v2.6.8 已启动 | 规则库',
+        console.info('[B站用户成分指示器] v2.6.9 已启动 | 规则库',
             rulesMeta.version, rulesMeta.count, '条 | 来源', rulesMeta.source);
     }
 
